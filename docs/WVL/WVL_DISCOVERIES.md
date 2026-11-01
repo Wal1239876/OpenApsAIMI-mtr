@@ -28,6 +28,23 @@ Principles:
 
 ---
 
+## Patiënt & Hardware Setup (WvL Profiel)
+
+- **Insuline:** **Lyumjev** (Ultra-rapid lispro analoog met treprostinil/citraat; snelle onset 10–15 min, felle vroege piek rond 45–60 min).
+- **Insulinepomp:** **Medtrum Nano** (Patchpomp met directe subcutane toediening).
+- **Sensor:** **FreeStyle Libre 2** (Interstitiële CGM; inherente fysiologische vertraging van 10–15 minuten t.o.v. capillair bloed plus sensorfiltering).
+- **Glucose-eenheden:** **mmol/L** (i.p.v. mg/dL). Intern rekent AAPS/AIMI vaak in mg/dL (1 mmol/L ≈ 18.0 mg/dL).
+- **De closed-loop dynamiek van deze specifieke setup:**
+  De interactie tussen *zeer snel piekende insuline (Lyumjev)* en een *vertraagd reagerende sensor (Libre 2)* is de hoofdoorzaak van de waargenomen overcorrecties op de piek:
+
+    1. De bloedglucose bereikt fysiologisch zijn piek en begint al te zakken door de actieve Lyumjev.
+    2. De Libre 2 toont door de sensor-lag nog een stijgende of vlakke curve (delta >= 0).
+    3. AIMI "ziet" op de sensor nog een hoge glucose die niet snel genoeg zakt en besluit een forse SMB af te vuren.
+    4. Deze extra bolus valt bovenop de reeds piekende Lyumjev, met een hardnekkige hypo 45–90 minuten later als gevolg.
+    5. Deze setup vereist daarom striktere remmen (`RiseCeilingGuard`, `TrajectoryGuard`, lagere `Max SMB` en realistische `Max IOB`).
+
+---
+
 # KB GOVERNANCE PRINCIPLES
 ## Purpose of this KB
 This document is a persistent engineering/runtime research knowledge base. It is intended to preserve:
@@ -118,6 +135,26 @@ It is a good “less aggressive” lever if you want the loop to be more hesitan
 - 2026-08-02 — User-reported runtime pattern: overcorrections recur when the day structure changes, especially on weekend-style days, and the problem is particularly visible when BG is already flattening or peaking yet AIMI still decides to deliver a relatively large SMB.
 - This supports the interpretation that the issue is not only raw SMB size, but also the fact that the AutoDrive/HTR layer can still treat a flattening curve as credible enough for a late correction when the daily routine changes.
 - The user also noted that during daytime it is hard to compensate by holding basal back because the basal is already very low (for example around 0.25 U/h at 16:00), which reinforces the hypothesis that the main problem is cumulative exposure from AutoDrive/adaptive basal persistence rather than a simple need for more basal reduction.
+
+### 2026-11-01 — Aanpak overcorrecties op de BG-top / post-piek hypo's
+- **Probleemstelling:** Zelfs wanneer de BG zijn absolute top heeft bereikt en afvlakt (delta ≈ 0), blijft AIMI relatief grote SMB's afvuren, waardoor er kort daarna een forse dip/hypo ontstaat.
+- **Uitgevoerde code-analyse:**
+  - Red Carpet logica (`DetermineBasalAIMI2.kt:15225-15305`) herstelt bolussen die door zachtere remmen (throttle, interval, tail damping) zijn verlaagd zodra maaltijd-/COB-context actief is.
+  - Maaltijdfase `PEAK_CORRECTION` (`MealAbsorptionPhaseEngine.kt:80`) wordt actief bij BG >= 180 mg/dL, IOB hoog en delta <= 2.0. Deze fase heeft `bypassesIobSurveillance = true`, waardoor de anti-stacking IOB-surveillance (`InsulinStackingStance.kt`) op de piek wordt omzeild en Red Carpet vrij spel heeft.
+  - Veiligheidsremmen voor dalende glucose (`isDroppingFastAtHigh` bij delta < -1.5 en `isNegDelta`) zien de vlakke top (delta ≈ 0) niet als daling en grijpen niet in.
+  - Eerdere instellingsinversie (`max smb = 0.8` vs `max smb high = 0.7`) liet door de SafetyNet-vergelijking (`max(baseLimit, maxSMBHB)`) alsnog 0.8 U per cyclus door.
+  - Een ruime `max iob = 8` met `priority factor = 1.05` en `extra = 0.5` creëerde tot 8.5 U IOB-ruimte om te blijven stapelen.
+- **Doorgevoerde instellingswijzigingen (2026-11-01):**
+  - `max smb`: 0.8 -> **0.4 U** (voorkomt grote individuele doses).
+  - `max smb high`: 0.7 -> **0.5 U** (herstelt de hiërarchie; begrenst high BG bolussen effectief).
+  - `max iob`: 8 -> **6 U** (verkleint de maximale insulinekamer).
+  - `Stop repeating biggest bolus` (`OApsAIMIRiseCeilingGuard`): **AAN** gezet (weigert herhaalde maximale bolussen na 3 opeenvolgende cycli tijdens stijging).
+  - `Trajectory Guard` (`OApsAIMITrajectoryGuardEnabled`): gecontroleerd **AAN**.
+  - `Straight-line tube advisor` (`OApsAIMIStraightLineTubeAdvisorEnabled`): **AAN**.
+  - `Bolus channel: ignore a veto built on a floored prediction` (`OApsAIMITubeVetoIgnoreFloorArtefact`): **OFF** (houdt veiligheidsveto's van de tube strikt intact).
+  - `Bolus channel: judge high glucose with insulin on board` (`OApsAIMITubeHyperClampPhysicalBound`): **ON** (blokkeert SMB's als actieve IOB de glucose fysiek al voldoende laat dalen).
+  - `Late meal damping` (`OApsAIMISmbLateFatDamping`): verduidelijkt dat dit een multiplier is (0 = 0% bolus / code-floor 0.50 bij late vetstijging 2-7u na maaltijd; aangeraden terug naar 0.70 of 1.0).
+- **Verwijzing:** Zie nieuw **Hoofdstuk 22** voor de volledige diepte-analyse en het AIMI Settings Compendium.
 
 ---
 
@@ -349,6 +386,7 @@ Instead:
     - Sample counts
       Use 10–12 for stable meals so AIMI treats them as reasonably learned
       Use a low count like 2 for snack because it is still uncertain
+
 ---
 
 # Status
@@ -2335,7 +2373,7 @@ Hormonitor provides the **observability and audit layer** that makes AIMI's deci
 The AIMI Context system supports the following context types that affect insulin dosing:
 
 | Context Type | Icon | Purpose | Effect on Insulin |
-|--------------|------|---------|-------------------|
+| :--- | :--- | :--- | :--- |
 | **Activity** | 🏃 | Exercise (cardio, strength, yoga, sports, walking) | ⬇️ -30% to -60% SMB (hypo risk) |
 | **Illness** | 🤒 | Sickness, infection, fever | ⬆️ +20% to +50% (resistance) |
 | **Stress** | 😰 | Emotional/work/exam stress | ⬆️ +10% to +30% (cortisol) |
@@ -2375,47 +2413,182 @@ The current code shows:
 
 ---
 
-# 21. AIMI Context System - Code Analysis
+# 22. Analyse van Piek-Overcorrecties & AIMI Settings Compendium
 
-## Context Types (from ContextIntent.kt)
+## Deel 1: Walter's Setup & Technische Root Cause Analyse van Overcorrecties op de BG-Top (2026-11-01)
 
-The AIMI Context system supports the following context types that affect insulin dosing:
+### 1.0 Walter's Hardware- & Therapieprofiel (De "Lyumjev + Libre 2 + Medtrum Nano" Dynamiek)
 
-| Context Type | Icon | Purpose | Effect on Insulin |
-|--------------|------|---------|-------------------|
-| **Activity** | 🏃 | Exercise (cardio, strength, yoga, sports, walking) | ⬇️ -30% to -60% SMB (hypo risk) |
-| **Illness** | 🤒 | Sickness, infection, fever | ⬆️ +20% to +50% (resistance) |
-| **Stress** | 😰 | Emotional/work/exam stress | ⬆️ +10% to +30% (cortisol) |
-| **Alcohol** | 🍷 | Alcohol consumption | ⬇️⬆️ Complex (initial drop, then delayed rise) |
-| **UnannouncedMealRisk** | 🍕 | Risk of surprise meals/snacking | Stay reactive with safety margins |
-| **SlowCarbMeal** | 🧀 | Fat/protein-rich meals (pizza, cheese, etc.) | Capped early SMB, damped late coverage |
-| **HypoRecovery** | 🍬 | Declared hypo/recovery window | Hard SMB-off, prefer basal |
-| **MenstrualCycle** | 🔄 | Menstrual cycle phase | Variable (luteal = +10-20% resistance) |
-| **Travel** | ✈️ | Timezone changes, travel stress | Conservative mode |
-| **Custom** | 📝 | Generic/unrecognized contexts | User-defined |
+Om het gedrag en de beslissingen van AIMI goed te doorgronden, is Walter's specifieke combinatie van insuline, pomp, sensor en weergave-eenheid doorslaggevend:
 
-## Pump Site Change - NOT an AIMI Context
+- **Insuline: Lyumjev (Ultra-rapid lispro analoog)**
+    - Door toevoeging van treprostinil en citraat treedt vaatverwijding op en start de opname al na 10–15 minuten.
+    - De **piekactiviteit valt al na 45–60 minuten** (in plaats van 75–90 min bij gewone Novorapid/Humalog).
+    - Werkt sneller en feller uit. Als de loop rond minuut 45–60 (op de sensorpiek) nog flinke SMB's aflevert, vallen die bovenop de maximale bloedpiek van de maaltijdinsuline.
+- **Sensor: FreeStyle Libre 2 (Interstitiële CGM)**
+    - Heeft een fysiologische vertraging van **10–15 minuten** (glucose in interstitieel vocht loopt achter op capillair bloed) plus sensorfiltering.
+    - **Het gevaar:** Wanneer de werkelijke bloedglucose rond minuut 45–50 al begint te dalen door de Lyumjev, toont de Libre 2 door deze vertraging nog een stijgende lijn of een vlakke top (delta >= 0).
+- **Pomp: Medtrum Nano**
+    - Patchpomp met directe subcutane infusie zonder slangetjes.
+- **Weergave-eenheid: mmol/L (i.p.v. mg/dL)**
+    - Walter rekent en leest af in **mmol/L**. Intern rekent AAPS/AIMI in **mg/dL** (1 mmol/L ≈ 18.0 mg/dL).
+    - Om vlot te schakelen tussen app-instellingen en dagelijkse bloedsuikers is onderstaande conversietabel leidend:
 
-**Finding:** "Pump Site Change" is **NOT** an AIMI context type.
+#### Conversietabel mmol/L en mg/dL voor AIMI Parameters
 
-- The string `careportal_pump_site_change` in `core/ui/src/main/res/values/strings.xml` (line 364) is a **Careportal entry type** for logging infusion site changes.
-- This is a **record-keeping feature**, not an insulin-dosing context.
-- The string exists in the UI strings but there is **no corresponding ContextIntent** in the codebase.
+| Waarde in mmol/L | Waarde in mg/dL | Relevante AIMI Functie / Drempelwaarde |
+| :--- | :--- | :--- |
+| **3,3 mmol/L** | 60 mg/dL | Absolute bodem / HypoGuard hard zero (`isBelowMinThreshold`) |
+| **4,0 mmol/L** | 72 mg/dL | `Tube Hypo Floor` (`AimiTubeHypoFloorMgdl`) standaard ondergrens |
+| **4,4 mmol/L** | 80 mg/dL | Ondergrens normale band / start actieve hypoprotectie |
+| **5,5 mmol/L** | 100 mg/dL | Typische streefwaarde / target glucose |
+| **6,7 mmol/L** | 120 mg/dL | Omschakeling naar `High BG SMB interval` & SafetyNet overgang |
+| **7,8 mmol/L** | 140 mg/dL | Start van gematigde correcties & verhoogde maaltijdwaakzaamheid |
+| **8,9 mmol/L** | 160 mg/dL | `Hyper Clamp` drempel (berekening met fysieke IOB) |
+| **10,0 mmol/L** | 180 mg/dL | **`High BG threshold`** (`OApsAIMIHighBg`): inschakeling `Max SMB High BG` & `PEAK_CORRECTION` |
+| **11,1 mmol/L** | 200 mg/dL | Diepe hyper correcties |
+| **13,9 mmol/L** | 250 mg/dL | Maximale correctiezone / Autodrive urgentie |
+| **+0,11 mmol/L / 5m** | +2,0 mg/dL / 5m | Drempel voor "bevestigde stijging" (bypasst IOB surveillance) |
+| **+0,44 mmol/L / 5m** | +8,0 mg/dL / 5m | `RiseCeilingGuard` drempel voor snelle stijging |
 
-## Activity Context BG Thresholds (from ContextInfluenceEngine.kt)
+---
 
-The current code shows:
-- Activity context reduces SMB by 8-40% depending on intensity
-- Sets `preferBasal = true` for MEDIUM/HIGH/EXTREME intensity
-- Extra caution when `currentBG < 90` or `currentBG < 110 && iob > 2.0`
+### 1.1 Het waargenomen fenomeen
 
-**Note:** The WVL_DISCOVERIES.md previously mentioned "possible basal stop under BG<=220" and "explicit SMB lockout during activity" as **observed runtime behavior**. This may be:
-1. Older code that has since been refactored
-2. A different module (Autodrive, Physio, or Safety)
-3. Runtime behavior that emerges from the combination of multiple systems
+Wanneer de bloedglucose na een maaltijd zijn top heeft bereikt en afvlakt (crest / plateau, met een delta rond 0 of licht negatief), blijft AIMI doordoseren met relatief forse Super Micro Bolussen (SMB). Hierdoor wordt overtollige insuline gestapeld (stacking) en volgt 45 tot 90 minuten later een harde daling richting hypo.
 
-## Confidence Classification
+---
 
-- **Confirmed code behaviour**: ContextIntent.kt, ContextInfluenceEngine.kt contain the actual context types
-- **Runtime/log-confirmed behaviour**: The BG 220 threshold for activity may be from older versions or combined system effects
-- **Requires future validation**: Exact interaction between Activity context and basal/TBR during exercise
+### 1.2 Oorzaken in de broncode (Waarom gebeurt dit?)
+
+#### 1. Red Carpet / Meal Mode overrule (`DetermineBasalAIMI2.kt:15225-15305`)
+
+In situaties met actieve maaltijden, koolhydraten (COB) of impliciete maaltijdcontext (`isRedCarpetSituation`) treedt de "Red Carpet" bescherming in werking:
+
+```kotlin
+// DetermineBasalAIMI2.kt regels 15255-15262
+val candidateUnits = if (gatedUnits < proposedUnits.toFloat() * 0.6f) {
+    consoleLog.add("✨ RED CARPET: Restoring meal bolus blocked by minor safety (Proposed=${"%.2f".format(proposedUnits)} vs Gated=${"%.2f".format(gatedUnits)})")
+    proposedUnits.toFloat()
+} else { gatedUnits }
+```
+
+Wanneer eerdere veiligheidschecks (zoals PK/PD tail damping, refractaire wachttijd of throttle) de bolus proberen af te remmen met meer dan 40%, herstelt Red Carpet de dosis naar de oorspronkelijke `proposedUnits`.
+
+#### 2. `PEAK_CORRECTION` schakelt IOB Surveillance uit (`MealAbsorptionPhaseEngine.kt:80-95` & `MealAbsorptionPhase.kt:24`)
+
+Wanneer BG >= 180 mg/dL (10,0 mmol/L), delta <= 2.0 mg/dL/5min en er al aanzienlijke IOB aanwezig is, classificeert het maaltijdmodel dit als `MealAbsorptionPhase.PEAK_CORRECTION`.
+
+In `MealAbsorptionPhase.kt`:
+
+```kotlin
+val bypassesIobSurveillance: Boolean
+    get() = this == FIRST_WAVE || this == SECOND_WAVE || this == PEAK_CORRECTION
+```
+
+Hierdoor wordt `InsulinStackingStance` (de IOB Surveillance guard die op plateaus bolussen afkapt tot max 0.38 U en Red Carpet blokkeert) **volledig overgeslagen**. De loop behandelt de situatie als "actieve correctie gewenst".
+
+#### 3. Veiligheidsremmen zijn blind op vlakke pieken (`DetermineBasalAIMI2.kt:16511-16550`)
+
+De valbeveiligingen grijpen pas in bij een scherpe daling:
+
+- `isDroppingFastAtHigh`: vereist BG > 180 mg/dL én delta < -1.5 mg/dL/5min.
+- `isDroppingFast`: vereist delta < -2.0 mg/dL/5min.
+- `isNegDelta`: is inactief tijdens maaltijdvensters (`!context.mealTime`).
+
+Op de top (delta tussen -0.5 en +0.5) ziet het algoritme géén snelle daling, maar wél een hoge actuele glucose.
+
+#### 4. De parameter-inversie (`max smb = 0.8` vs `max smb high = 0.7`)
+
+In `SafetyNet.kt` en `DetermineBasalAIMI2.kt`:
+
+```kotlin
+val maxSmbCap = if (maxSMBHB > baseLimit) maxSMBHB.toFloat() else baseLimit.toFloat()
+```
+
+Omdat `baseLimit` kan oplopen tot de normale `maxSMB` (0.8 U), en `maxSMBHB` op 0.7 U stond, won `baseLimit` (0.8 U). Hierdoor kon elke 5 minuten alsnog 0.8 U binnenvallen.
+
+#### 5. Ruime Max IOB headroom
+
+Bij `max iob = 8` met `priority max iob factor = 1.05` en `extra = 0.5` mag de actieve insuline oplopen tot 8.5 U. Zolang de actuele IOB daar nog onder zat, bleef de loop doordoseren.
+
+---
+
+## Deel 2: AIMI Settings Compendium (Menu-overzicht, Werking & Actuele Waarden)
+
+Dit overzicht beschrijft alle relevante instellingen voor bolussturing, anti-stacking en trajectcontrole, gerangschikt per menulocatie.
+
+### 2.1 Menu: Preferences Lab > Dose Limits & Control Center > Protection (Dosisplafonds)
+
+| Instelling (Code Key) | Menu-pad | Werking & Toelichting | Standaard | Actuele Waarde (WvL) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Max SMB** (`OApsAIMIMaxSMB`) | Preferences Lab > Lab Dose Limits | Het absolute basisplafond voor een enkele Super Micro Bolus onder de High BG drempel. | 0.5 U | **0.4 U** *(was 0.8)* |
+| **Max SMB (High BG)** (`OApsAIMIHighBGMaxSMB`) | Preferences Lab > Lab Dose Limits | Het maximale bolusplafond zodra BG boven de High BG drempel (>= 180 mg/dL / 10.0 mmol/L) komt. Moet >= normale Max SMB zijn. | 0.8 U | **0.5 U** *(was 0.7)* |
+| **High BG threshold** (`OApsAIMIHighBg`) | Preferences Lab > Lab Dose Limits | De bloedsuikerdrempel (mg/dL) waarboven AIMI overschakelt naar agressievere correctiepaden en `Max SMB (High BG)` hanteert. (180 mg/dL = 10.0 mmol/L). | 180 mg/dL | **180 mg/dL** (10.0 mmol/L) |
+| **Max IOB** (`AapsSmbMaxIob`) | OpenAPS / AIMI parameters | De maximale hoeveelheid actieve insuline (IOB) die de loop door toedoen van SMB's en verhoogde basalen mag opbouwen. | 4.0 – 6.0 U | **6.0 U** *(was 8.0)* |
+| **Priority Max IOB Factor** (`OApsAIMIPriorityMaxIobFactor`) | Control Center > Protection | Vermenigvuldigingsfactor voor Max IOB tijdens actieve maaltijden (bijv. 1.05 = Max IOB x 1.05). | 1.20 | **1.05** |
+| **Priority Max IOB Extra U** (`OApsAIMIPriorityMaxIobExtraU`) | Control Center > Protection | Vaste hoeveelheid extra eenheden IOB die tijdens maaltijdstijgingen bovenop de Max IOB mag worden gestapeld. | 2.0 U | **0.5 U** |
+| **Red Carpet Restore Threshold** (`OApsAIMIRedCarpetRestoreThreshold`) | Control Center > Protection | Drempelwaarde waaronder Red Carpet bolusverminderingen herstelt (0.50 – 0.95). | 0.75 | **0.75** |
+
+---
+
+### 2.2 Menu: Preferences Autodrive > Safety / Protection (Anti-Stacking & Plafondbewaking)
+
+| Instelling (Code Key) | Menu-pad | Werking & Toelichting | Standaard | Actuele Waarde (WvL) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stop repeating the biggest bolus while glucose climbs** (`OApsAIMIRiseCeilingGuard`) | Preferences Autodrive (of Protection) | Weigert de bolus zodra de loop tijdens een stijging (delta >= 8 mg/dL/5m / 0.44 mmol/L) 3 keer op rij exact het maximale bolusplafond heeft afgeleverd. Voorkomt dead-time stacking vóórdat eerdere insuline zichtbaar is. | **OFF** | **AAN** *(zojuist aangezet)* |
+| **IOB surveillance (anti-stacking)** (`OApsAIMIIobSurveillanceGuard`) | AIMI Settings > Protection | Detecteert plateaus en afvlakkende stijgingen met al substantiële IOB. Dempt SMB (0.32x, cap 0.38 U), blokkeert Red Carpet restore en geeft tijdelijk lichte voorkeur aan TBR. | **ON** | **ON** |
+| **Meal-confirmed early release** (`OApsAIMIMealConfirmedEarlyRelease`) | Preferences Autodrive | Laat de loop vroegtijdig het volledige SMB- en basaalplafond benutten bij een bevestigde maaltijdstijging. | OFF | **OFF** |
+| **Aggressive-rise SMB floor** (`OApsAIMIautodriveAggressiveSmbFloor`) | Preferences Autodrive | Garandeert bij een bevestigde agressieve stijging minimaal de gedefinieerde prebolus-waarde als bodem. | OFF | **OFF** |
+
+---
+
+### 2.3 Menu: Preferences Trajectory > Trajectory Guards & Tube Tuning (Baan- & Kokersturing)
+
+| Instelling (Code Key) | Menu-pad | Werking & Toelichting | Standaard | Actuele Waarde (WvL) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Trajectory Guard Enabled** (`OApsAIMITrajectoryGuardEnabled`) | Preferences Trajectory > Trajectory Guards | Hoofdschakelaar fase-ruimte trajectbewaking. Berekent kromming kappa, convergentiesnelheid v en energie E. Dempt SMB (15% – 70%) bij afbuigen naar doel (`CLOSING_CONVERGING`) of overmatige kromming (`TIGHT_SPIRAL`). | OFF | **AAN** |
+| **Straight-line tube advisor** (`OApsAIMIStraightLineTubeAdvisorEnabled`) | Preferences Trajectory > Trajectory Guards | Voorspellende discrete regelaar (MPC-lite). Berekent een veilige koker (tube) en spreekt een bindend **veto** uit (SMB = 0) als de voorspelling onder de veilige ondergrens dreigt te zakken. | OFF | **AAN** |
+| **Bolus channel: ignore a veto built on a floored prediction** (`OApsAIMITubeVetoIgnoreFloorArtefact`) | Preferences Trajectory > Trajectory Guards | Wanneer AAN, negeert de loop een Tube-veto als de voorspelling botst op de minimale wiskundige rekenbodem (39 mg/dL / 2.2 mmol/L). Wanneer **OFF**, blijft het veto altijd strikt gehandhaafd. | OFF | **OFF** *(veilige stand)* |
+| **Bolus channel: judge high glucose with insulin on board** (`OApsAIMITubeHyperClampPhysicalBound`) | Preferences Trajectory > Trajectory Guards | Vervangt de kunstmatige 80 mg/dL clamp bij hoge BG door de fysische verwachting: BG - (IOB x ISF). Blokkeert SMB's als de reeds aanwezige IOB toereikend is om de glucose omlaag te trekken. | ON | **ON** *(veilige stand)* |
+| **Tube: minimum predicted BG floor** (`AimiTubeHypoFloorMgdl`) | Preferences Trajectory > Tube Advanced Tunables | De harde ondergrens van de koker. Een bolus mag de voorspelde curve hier nooit onder drukken. (72 mg/dL = 4.0 mmol/L). | 72.0 mg/dL (4.0 mmol/L) | **72.0 mg/dL** (4.0 mmol/L) |
+| **Tube: hyper band above target** (`AimiTubeHyperBandMgdl`) | Preferences Trajectory > Tube Advanced Tunables | Marge boven target. Binnen deze band stuurt de tube rustig; daarboven wordt sterker richting target getrokken. (35 mg/dL ≈ 1.9 mmol/L). | 35.0 mg/dL (1.9 mmol/L) | **35.0 mg/dL** (1.9 mmol/L) |
+| **Tube: aggressiveness** (`AimiTubeAggressiveness`) | Preferences Trajectory > Tube Advanced Tunables | Correctiescherpte van de koker (1.0 = standaard, < 1.0 is voorzichtiger). | 1.0 | **1.0** |
+| **Tube: max basal trim** (`AimiTubeBasalTrimMax`) | Preferences Trajectory > Tube Advanced Tunables | Percentage waarmee basaal getrimd mag worden als SMB gereduceerd is (max 12%, interne vloer 88%). | 0.12 | **0.12** |
+| **Tube: kappa safety margin** (`AimiTubeKappaSafetyMargin`) | Preferences Trajectory > Tube Advanced Tunables | Veiligheidsmarge op de geschatte BG-daling per eenheid SMB. | 0.08 | **0.08** |
+
+---
+
+### 2.4 Menu: Preferences PK/PD > Tail Prudence / Stability (Insulinedemping)
+
+| Instelling (Code Key) | Menu-pad | Werking & Toelichting | Standaard | Actuele Waarde (WvL) |
+| :--- | :--- | :--- | :--- | :--- |
+| **SMB tail damping factor** (`OApsAIMISmbTailDamping`) | Preferences PK/PD > Tail Prudence | Multiplier voor SMB wanneer actieve insuline in de piek/staartfase zit. **Let op:** lagere waarde = sterkere demping (`0.70` = -30%, `0.85` = -15%, `0.92` = -8%). | 0.85 | **0.70** *(sterkste demping)* |
+| **Late meal damping factor** (`OApsAIMISmbLateFatDamping`) | Preferences PK/PD > Stability | Multiplier voor SMB bij vermoeden van late vet/eiwit-stijging (2–7 uur na maaltijd). `0.70` = 30% demping. `0` dwingt code-ondergrens 0.50 af. | 0.70 | **0** *(advies: 0.70)* |
+| **SMB exercise damping** (`OApsAIMISmbExerciseDamping`) | Preferences PK/PD > Stability | Multiplier voor SMB tijdens of kort na geregistreerde lichamelijke inspanning. | 0.60 | **0.60** |
+
+---
+
+### 2.5 Menu: Preferences Manual Modes & Maaltijden (Interval & Factoren)
+
+| Instelling (Code Key) | Menu-pad | Werking & Toelichting | Standaard | Actuele Waarde (WvL) |
+| :--- | :--- | :--- | :--- | :--- |
+| **High BG SMB interval** (`OApsAIMIHighBGinterval`) | Preferences Manual Modes > High BG | Minimale wachttijd (minuten) tussen twee opeenvolgende SMB's wanneer BG > 120 mg/dL (6.7 mmol/L). | 3 min | **3 min** |
+| **Meal factor** (`OApsAIMIMealFactor`) | Preferences Manual Modes > Meal Mode | Schaalfactor voor SMB tijdens algemene maaltijdmodus (100 = 1.0x). | 100% | **100%** |
+| **Breakfast factor** (`OApsAIMIBFFactor`) | Preferences Manual Modes > Breakfast | Schaalfactor voor SMB tijdens ontbijt (100 = 1.0x). | 100% | **100%** |
+| **Lunch factor** (`OApsAIMILunchFactor`) | Preferences Manual Modes > Lunch | Schaalfactor voor SMB tijdens lunch (100 = 1.0x). | 100% | **100%** |
+| **Dinner factor** (`OApsAIMIDinnerFactor`) | Preferences Manual Modes > Dinner | Schaalfactor voor SMB tijdens diner (100 = 1.0x). | 100% | **100%** |
+| **High Carb factor** (`OApsAIMIHCFactor`) | Preferences Manual Modes > High Carb | Schaalfactor voor SMB tijdens koolhydraatrijke maaltijden. | 100% | **100%** |
+
+---
+
+### 2.6 Aanbevolen werkwijze bij toekomstige afstemming
+
+1. **Als de stijging op de piek te traag afbuigt:**
+   Verhoog `Max SMB (High BG)` niet meteen; controleer eerst de koolhydraatverhouding (ICR) of geef een fractie meer prebolus.
+2. **Als er na de piek toch nog te veel insuline valt:**
+   Verlaag `Max IOB` met stapjes van 0.5 U of zet `Tube minimum predicted BG floor` van 72 naar 75-78 mg/dL (4.2 - 4.3 mmol/L).
+3. **Behoud van stabiliteit:**
+   Houd `Stop repeating biggest bolus` altijd AAN en laat de Tube Advisor met `judge high glucose with IOB = ON` actief.
+
+
