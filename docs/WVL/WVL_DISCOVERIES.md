@@ -156,6 +156,31 @@ It is a good “less aggressive” lever if you want the loop to be more hesitan
   - `Late meal damping` (`OApsAIMISmbLateFatDamping`): verduidelijkt dat dit een multiplier is (0 = 0% bolus / code-floor 0.50 bij late vetstijging 2-7u na maaltijd; aangeraden terug naar 0.70 of 1.0).
 - **Verwijzing:** Zie nieuw **Hoofdstuk 22** voor de volledige diepte-analyse en het AIMI Settings Compendium.
 
+### 2026-11-02 — Medtrum-pomp bleef hangen op ‘handshaking’
+- **Probleem:** De Medtrum-pomp bleef hangen op ‘handshaking’.
+- **Geprobeerd:** In Medtrum Settings → Advanced Settings **Scan on connection error** op **ON** gezet en de telefoon herstart. Dit had geen effect.
+- Daarna **BT watchdog** opgezocht en op **ON** gezet. Na een telefoonherstart werkte de verbinding weer.
+- **Conclusie:** De BT-watchdog-instelling was de laatste wijziging vóór herstel, maar omdat de instellingen na elkaar zijn aangepast, is niet zeker welke stap het probleem oploste. De oorzaak is niet bevestigd.
+
+### 2026-11-04 — Betekenis en gedrag van Manual Mode-maaltijdinstellingen
+- **Gebruikersvraag:** In de praktijk leek het niet alsof de Manual Mode-factoren invloed hadden op de maaltijdsturing. Ook was onduidelijk hoe ze zich verhouden tot `Meal Modes Max Basal`, prebolussen, modusduur en `Oaps Aimi BF interval`.
+- **Door gebruiker gemelde waarden in de instellingen:**
+  - Breakfast / BF factor: **50**
+  - Lunch factor: **1** (eerder ongeveer **75** ingesteld)
+  - Dinner factor: **1** (eerder **100** ingesteld)
+  - High Carb factor: **140**
+  - Snack factor: **25**
+  - Generic Meal factor: **50**
+- **Factoren — codebevinding:** De factoren worden als percentages opgeslagen en door 100 gedeeld. De actieve maaltijdmodus selecteert de bijbehorende factor voor de SMB-berekening. De factor verandert niet rechtstreeks `Meal Modes Max Basal` en ook niet de ingestelde legacy-prebolus; die worden via afzonderlijke paden afgehandeld. De factor stuurt SMB's zolang de automation-notitie de maaltijdmodus actief houdt. Veiligheidslogica en de factorgrenzen kunnen het effect op de uiteindelijke SMB verkleinen of begrenzen.
+- **Factoren — belangrijke eenhedenfout:** De TPO-mealfactorladder gebruikt waarden als `0.70`, `0.85` en `1.00`, terwijl de maaltijd-factorvoorkeuren percentages zijn met een minimum van `1.0`. Bij toepassing worden ladderwaarden naar dat minimum begrensd. Dit codepad kan dus een factor op `1` zetten. Dit is een plausibele verklaring voor de gemelde Lunch- en Dinner-waarden, maar zonder voorkeurhistorie/TPO-sessielogs is niet bevestigd dat TPO deze waarden bij deze gebruiker heeft gewijzigd.
+- **Factoren — tweede schaalinconsistentie:** Advisor-tuning berekent kleine stappen (`0.05`–`0.20`) op dezelfde voorkeuren die in procentpunten worden opgeslagen. Daardoor zijn zulke voorgestelde wijzigingen in de praktijk vrijwel onzichtbaar. De automatische writers moeten met dezelfde schaal als de opgeslagen waarden werken.
+- **`Meal Modes Max Basal`:** Dit is een aparte vaste TBR-instelling, geen maaltijd-factor. In de eerste 30 minuten van een actieve legacy Manual Mode vraagt AIMI de ingestelde basaalrate aan als temp-basaal voor 30 minuten. Dit is een vaste ingestelde rate, geen SMB-factor. De aanvraag wordt gedaan in die eerste 30-minutenperiode; standaard veiligheidsgrenzen kunnen de uitvoering wel begrenzen. Als de aanvraag is geaccepteerd, maakt het verlopen van de maaltijdnotitie die temp-basaal niet vanzelf korter: de pomp kan de ingestelde temp-basaal nog tot het einde van die 30 minuten uitvoeren, tenzij een latere pomp-/loopbeslissing deze vervangt of aanpast.
+- **Prebolussen:** De ingestelde prebolusbedragen zijn vaste bedragen en worden via een aparte legacy-route aangeboden in de ingestelde prebolusvensters binnen de eerste 30 minuten van de modus. Ze worden niet met de maaltijd-factor vermenigvuldigd. De aanvraag kan door veiligheidsvoorwaarden, zoals de IOB-bewaking, worden tegengehouden; “vast ingesteld” betekent dus niet dat de pomp de dosis onder alle omstandigheden altijd krijgt.
+- **Modusduur:** Een automation-notitie kan een eigen duur hebben. Zolang die notitie actief is, herkent AIMI de bijbehorende modus; de code controleert de activiteit aan de hand van `timestamp + duration`. De duur van de notitie bepaalt dus hoelang de maaltijdmodus actief is, maar trekt een al aangevraagde temp-basaal van 30 minuten niet automatisch in. De notitieduur kan wel latere modusacties verhinderen. Bij Dinner wordt P2 alleen geprobeerd als Dinner nog actief is in het venster van minuut 15 tot en met 24. Een notitie die vóór minuut 15 verloopt, verhindert daarom de Dinner-P2 via deze route. Ook P1 en P2 blijven afhankelijk van de veiligheidsvoorwaarden; dit beschrijft codegedrag en garandeert geen aflevering.
+- **SMB-factor en -interval:** Dit zijn instellingen voor de SMB-sturing naast de vaste TBR en ingestelde prebolussen. De factor schaalt de berekende SMB; de interval bepaalt de basiswachttijd tussen SMB's. Ze gelden zolang de automation-notitie de bijbehorende maaltijdmodus actief houdt, niet alleen in de eerste 30 minuten. De interval kan op basis van omstandigheden worden aangepast; bij delta > 15 mg/dL per 5 minuten kiest de berekening bijvoorbeeld 1 minuut in plaats van de ingestelde basisinterval.
+- **`Oaps Aimi BF interval = 3`:** Dit is dus een basiswachttijd van **3 minuten tussen SMB's** wanneer Breakfast-modus actief is; het is geen modusduur of prebolustiming.
+- **Bron en zekerheid:** Bevindingen uit code-inspectie in de huidige werkboom plus door de gebruiker gemelde schermwaarden; de getoonde Lunch/Dinner waarden en eerdere waarden zijn gebruikersrapportage. Niet vastgesteld wanneer of door welke instelling/writer deze waarden zijn veranderd. Dit is een uitleg van codegedrag, geen aanbeveling om insulinedoseringen te wijzigen.
+
 ---
 
 ## Core metadata guidance
@@ -2590,5 +2615,4 @@ Dit overzicht beschrijft alle relevante instellingen voor bolussturing, anti-sta
    Verlaag `Max IOB` met stapjes van 0.5 U of zet `Tube minimum predicted BG floor` van 72 naar 75-78 mg/dL (4.2 - 4.3 mmol/L).
 3. **Behoud van stabiliteit:**
    Houd `Stop repeating biggest bolus` altijd AAN en laat de Tube Advisor met `judge high glucose with IOB = ON` actief.
-
 
